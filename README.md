@@ -4,6 +4,7 @@ Zentrale GitHub-Bausteine für alle supsign-Repos. Was hier liegt, gilt überall
 
 - [Dependabot](#dependabot): Regeln, Ablauf, Einbindung
 - [Branch-Schutz](#branch-schutz): Standard für den Default-Branch
+- [Bot-PRs](#bot-prs): geplante Updates, die Dependabot nicht kann
 
 ## Dependabot
 
@@ -93,3 +94,25 @@ Standard für den Default-Branch jedes Repos mit CI. Gesetzt wird er mit [`scrip
 - Reviews nach Team-Entscheid pro Repo (0, 1 oder 2). Sind Reviews Pflicht, bekommen die Apps `github-actions` und `dependabot` den Review-Bypass. Menschen brauchen ihre Reviews weiterhin.
 
 Klassischer Branch-Schutz statt Ruleset, weil Rulesets GitHub Actions nicht als Bypass-Akteur akzeptieren (HTTP 422, „must be part of the ruleset source or owner organization“). Repo-eigene Rulesets mit Review- oder Check-Regeln meldet das Skript, damit sie überführt werden.
+
+## Bot-PRs
+
+Für Updates, die Dependabot nicht kann (z.B. `vp migrate`, `npm audit fix` für transitive Pakete), legt ein geplanter Workflow die Änderung selbst an und gibt sie an [`actions/bot-pr`](actions/bot-pr/action.yml) weiter. Die Action committet auf einen Bot-Branch, legt den PR an, gibt den wartenden CI-Lauf frei und mergt bei grünem `ci`. Bei roter CI bleibt der PR offen und der Lauf wird rot.
+
+```yaml
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+steps:
+  - uses: actions/checkout@v7
+  # ... Update-Schritt, der Dateien ändert ...
+  - if: steps.update.outputs.changed == 'true'
+    uses: supsign/.github/actions/bot-pr@main
+    with:
+      branch: deps/audit-fix
+      title: npm audit fix
+      body: Automatisch von audit-fix.yml.
+```
+
+Der CI-Workflow braucht zusätzlich `workflow_dispatch`, weil der Merge über `GITHUB_TOKEN` keinen push-Lauf auslöst. Die Action holt ihn nach.

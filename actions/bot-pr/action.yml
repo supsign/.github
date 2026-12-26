@@ -1,0 +1,93 @@
+name: Bot-PR
+description: >-
+  Committet die Aenderungen im Arbeitsverzeichnis auf einen Bot-Branch, legt
+  einen PR an, gibt dessen wartenden CI-Lauf frei und mergt bei gruenem Lauf.
+  Bei roter CI bleibt der PR offen und der Schritt schlaegt fehl.
+
+# Fuer geplante Update-Workflows (vite-plus-Update, audit-fix), die mit
+# GITHUB_TOKEN arbeiten. Eine GitHub-App oder ein Bot-PAT gibt es in der Org
+# nicht, ein persoenliches PAT wuerde im Namen einer Person mergen.
+#
+# Warum die Freigabe: ein PR ueber GITHUB_TOKEN bekommt einen
+# pull_request-Lauf, der auf Freigabe wartet (action_required) und sonst
+# ablaeuft. Ein per workflow_dispatch gestarteter Lauf erscheint nicht am PR
+# und zaehlt nicht fuer den Branch-Schutz (ausprobiert:
+# signage-webcontent-packages, mergeStateStatus BLOCKED statt CLEAN).
+#
+# Der aufrufende Job braucht permissions actions, contents und pull-requests
+# write. Der CI-Workflow braucht einen workflow_dispatch-Trigger: der Merge
+# ueber GITHUB_TOKEN loest keinen push-Lauf aus, den holt die Action nach.
+
+inputs:
+  branch:
+    description: Bot-Branch, wird bei jedem Lauf neu geschrieben (force-push)
+    required: true
+  title:
+    description: Titel von Commit und PR
+    required: true
+  body:
+    description: PR-Beschreibung (Markdown)
+    required: true
+  ci-workflow:
+    description: Dateiname des CI-Workflows
+    default: ci.yml
+  merge-method:
+    description: merge, squash oder rebase, muss in den Repo-Einstellungen erlaubt sein
+    default: squash
+  token:
+    description: Token mit Schreibrechten, im Normalfall GITHUB_TOKEN
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BRANCH: ${{ inputs.branch }}
+        TITLE: ${{ inputs.title }}
+        BODY: ${{ inputs.body }}
+        CI_WORKFLOW: ${{ inputs.ci-workflow }}
+        MERGE_METHOD: ${{ inputs.merge-method }}
+      run: |
+        # Nicht aus github.event: bei schedule fehlt dort das Repository.
+        BASE=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git switch -C "$BRANCH"
+        git add -A
+        git commit -q -m "$TITLE"
+        git push -f origin "$BRANCH"
+        sha=$(git rev-parse HEAD)
+
+        pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+        if [ -z "$pr" ]; then
+          gh pr create --base "$BASE" --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          pr=$(gh pr view "$BRANCH" --json number --jq .number)
+        else
+          gh pr edit "$pr" --title "$TITLE" --body "$BODY"
+        fi
+
+        for i in $(seq 30); do
+          run=$(gh run list --workflow "$CI_WORKFLOW" --commit "$sha" --event pull_request --json databaseId --jq '.[0].databaseId // empty')
+          [ -n "$run" ] && break
+          sleep 10
+        done
+        [ -n "$run" ] || { echo "::error::Kein CI-Lauf fuer $sha gefunden"; exit 1; }
+
+        # Wartet der Lauf nicht auf Freigabe, schlaegt das fehl, und das ist gut so.
+        gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/approve" >/dev/null || true
+        sleep 15
+        gh run watch "$run" --interval 30 >/dev/null || true
+
+        if [ "$(gh run view "$run" --json conclusion --jq .conclusion)" != success ]; then
+          gh pr comment "$pr" --body "CI rot: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run. Braucht Handarbeit, der PR bleibt offen."
+          echo "::error::CI rot, PR #$pr bleibt offen"
+          exit 1
+        fi
+
+        # sha: gemergt wird genau der Commit, den die CI geprueft hat.
+        gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$pr/merge" -f merge_method="$MERGE_METHOD" -f sha="$sha" >/dev/null
+        git push origin --delete "$BRANCH"
+        # Der Merge ueber GITHUB_TOKEN loest keinen push-Lauf aus.
+        gh workflow run "$CI_WORKFLOW" --ref "$BASE"
